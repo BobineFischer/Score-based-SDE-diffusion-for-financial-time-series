@@ -1,0 +1,408 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[french]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remarque}{Remarque}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\dd}{\mathrm{d}}
+\newcommand{\x}{\mathbf{x}}
+\newcommand{\bz}{\mathbf{z}}
+
+\title{Génération de séries temporelles financières par modèles de diffusion à base de score (SDE)\\[4pt]
+\large Monte Carlo et optimisation en domaine fréquentiel par perte STFT}
+\author{Baiyi REN}
+\date{22 Février 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Les modèles de diffusion à base de score, formulés comme des équations différentielles stochastiques (EDS), apprennent à inverser un processus de bruitage progressif afin d'échantillonner une loi de données inconnue. Nous étudions leur usage comme générateurs de scénarios pour la simulation Monte Carlo de rendements financiers. Dans une première expérience, un réseau de score entraîné sur une loi marginale à queues épaisses (Student-$t$ à 4 degrés de liberté) reproduit la distribution des rendements journaliers avec une distance de Wasserstein $W_1 \approx 1{,}1\times10^{-4}$ (contre $1{,}9\times10^{-3}$ pour un Monte Carlo gaussien) et une Expected Shortfall à 1\,\% de $5{,}11\,\%$ (valeur théorique $5{,}19\,\%$). Nous montrons cependant qu'un modèle de diffusion \emph{scalaire} échantillonné jour par jour ne produit aucune dépendance temporelle, et que la kurtosis, utilisée comme critère d'arrêt, est un estimateur instable lorsque le quatrième moment est infini. Dans une seconde expérience, nous entraînons un modèle de diffusion sur des \emph{fenêtres} de 128 jours issues d'un processus GARCH(1,1), et ajoutons à la perte de \emph{denoising score matching} une perte STFT multi-résolution sur l'estimation débruitée $\hat{\x}_0$. Le modèle entraîné par DSM seul reproduit le regroupement de volatilité (autocorrélation de $|r_t|$ au retard 1 : $0{,}109$ contre $0{,}108$ dans les données), alors qu'un générateur i.i.d. à loi marginale exacte sous-estime l'ES à 20 jours de 14\,\%. En revanche, la perte STFT appliquée à tous les niveaux de bruit \emph{dégrade} le modèle : l'écart-type généré augmente de 21\,\% ($\lambda=0{,}2$) à 46\,\% ($\lambda=1$) et l'ES à 20 jours est surestimée de 30 à 36\,\%. Nous expliquons ce phénomène : l'estimateur de Tweedie, espérance conditionnelle, a nécessairement moins d'énergie spectrale que les données, et forcer l'égalité des spectrogrammes biaise le score. Restreinte aux faibles bruits, la perte devient neutre. Enfin, l'usage de variables aléatoires communes divise par 2 à 12 l'erreur Monte Carlo sur la comparaison des modèles.
+\end{abstract}
+
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+
+La simulation Monte Carlo est l'outil de référence pour l'évaluation des risques de marché : on simule un grand nombre de trajectoires de rendements, puis on estime des espérances (prix d'options, pertes moyennes) ou des quantiles (Value-at-Risk, Expected Shortfall) par moyennes empiriques. La qualité de ces estimations dépend toutefois entièrement du \emph{modèle génératif} utilisé pour simuler les trajectoires. Le modèle gaussien (mouvement brownien géométrique) est simple mais ignore deux faits stylisés bien documentés des rendements financiers~\cite{cont2001}: les \emph{queues épaisses} de la distribution marginale et le \emph{regroupement de volatilité} (les grandes variations tendent à être suivies de grandes variations).
+
+Les modèles de diffusion à base de score~\cite{song2021,ho2020,sohl2015} offrent une alternative non paramétrique : au lieu de postuler une loi, on apprend le \emph{score} $\nabla_\x \log p_t(\x)$ d'une famille de lois bruitées, puis on génère des échantillons en intégrant numériquement une EDS en temps inverse. Ces modèles ont été appliqués avec succès aux séries temporelles~\cite{tashiro2021,rasul2021}.
+
+Ce mini-mémoire poursuit trois objectifs :
+\begin{enumerate}
+  \item présenter le cadre théorique des EDS de diffusion et du \emph{score matching}, en soulignant que \emph{chaque étape} (entraînement, échantillonnage, utilisation en aval) est une procédure Monte Carlo ;
+  \item évaluer de manière critique une implémentation existante (modèle scalaire VP-SDE pour des rendements journaliers) et en identifier les limites ;
+  \item explorer une \emph{optimisation en domaine fréquentiel} : l'ajout d'une perte STFT (\emph{Short-Time Fourier Transform}) multi-résolution, issue de la synthèse audio~\cite{yamamoto2020}, pour mieux capturer la structure temps-fréquence des séries générées.
+\end{enumerate}
+
+Toutes les valeurs numériques rapportées proviennent des expériences décrites à la section~\ref{sec:protocole} ; les données sont \emph{synthétiques} (Student-$t$ puis GARCH), ce qui permet de comparer chaque générateur à une vérité terrain connue.
+
+%=====================================================================
+\section{Cadre théorique : diffusion par EDS et score matching}
+%=====================================================================
+
+\subsection{Processus direct}
+
+Soit $p_0$ la loi des données sur $\R^d$. On définit un processus de bruitage $\{\x(t)\}_{t\in[0,1]}$ solution de l'EDS d'Itô
+\begin{equation}
+  \dd\x = \mathbf{f}(\x,t)\,\dd t + g(t)\,\dd\mathbf{w}, \qquad \x(0)\sim p_0,
+  \label{eq:forward}
+\end{equation}
+où $\mathbf{w}$ est un mouvement brownien standard. Nous utilisons l'EDS \emph{à variance préservée} (VP-SDE) de Song \textit{et al.}~\cite{song2021}, limite continue du modèle DDPM~\cite{ho2020} :
+\begin{equation}
+  \dd\x = -\tfrac12\beta(t)\,\x\,\dd t + \sqrt{\beta(t)}\,\dd\mathbf{w},
+  \qquad \beta(t) = \beta_{\min} + t(\beta_{\max}-\beta_{\min}),
+\end{equation}
+avec $\beta_{\min}=0{,}1$ et $\beta_{\max}=20$. Le noyau de transition est gaussien et explicite :
+\begin{equation}
+  p_{0t}(\x_t\mid\x_0) = \mathcal{N}\!\big(\x_t;\ \alpha(t)\x_0,\ \sigma^2(t)\mathbf{I}\big),
+  \label{eq:kernel}
+\end{equation}
+avec $\alpha(t)=\exp\!\big(-\tfrac14 t^2(\beta_{\max}-\beta_{\min}) - \tfrac12 t\beta_{\min}\big)$ et $\sigma^2(t) = 1-\alpha^2(t)$.
+Pour $t=1$, $\alpha(1)\approx e^{-5}$ : la loi terminale est très proche de $\mathcal{N}(0,\mathbf{I})$, indépendamment de $p_0$.
+
+\subsection{EDS inverse}
+
+Un résultat d'Anderson~\cite{anderson1982} établit que le processus renversé dans le temps est lui-même solution d'une EDS :
+\begin{equation}
+  \dd\x = \big[\mathbf{f}(\x,t) - g(t)^2\,\nabla_\x\log p_t(\x)\big]\dd t + g(t)\,\dd\bar{\mathbf{w}},
+  \label{eq:reverse}
+\end{equation}
+où $\bar{\mathbf{w}}$ est un brownien en temps rétrograde et $\dd t<0$. La seule quantité inconnue est le \emph{score} $\nabla_\x\log p_t$. Si on en dispose, simuler~\eqref{eq:reverse} de $t=1$ à $t=0$ à partir de $\x(1)\sim\mathcal{N}(0,\mathbf{I})$ produit des échantillons de $p_0$.
+
+\subsection{Denoising score matching}
+
+Le score marginal $\nabla\log p_t$ est inaccessible, mais le score conditionnel l'est grâce à~\eqref{eq:kernel} : $\nabla_{\x_t}\log p_{0t}(\x_t\mid\x_0) = -(\x_t-\alpha\x_0)/\sigma^2 = -\bz/\sigma$ si $\x_t=\alpha\x_0+\sigma\bz$. Vincent~\cite{vincent2011} a montré que minimiser l'erreur quadratique par rapport au score conditionnel est équivalent (à une constante près) à la minimiser par rapport au score marginal. En paramétrant le score par un réseau prédisant le bruit, $\mathbf{s}_\theta(\x,t) = -\bm{\epsilon}_\theta(\x,t)/\sigma(t)$, on obtient la perte
+\begin{equation}
+  \mathcal{L}_{\mathrm{DSM}}(\theta) = \E_{t\sim\mathcal{U}(\varepsilon,1)}\ \E_{\x_0\sim p_0}\ \E_{\bz\sim\mathcal{N}(0,\mathbf{I})}
+  \Big[\big\|\bm{\epsilon}_\theta\big(\alpha(t)\x_0+\sigma(t)\bz,\,t\big)-\bz\big\|^2\Big].
+  \label{eq:dsm}
+\end{equation}
+C'est exactement la perte implémentée dans le code étudié (fonction \texttt{loss\_fn}).
+
+\subsection{Discrétisation d'Euler--Maruyama}
+
+Avec $K$ pas de taille $\Delta t = (1-\varepsilon)/(K-1)$, le schéma d'Euler--Maruyama appliqué à~\eqref{eq:reverse} s'écrit
+\begin{equation}
+  \x_{k+1} = \x_k + \Big[\tfrac12\beta(t_k)\x_k + \beta(t_k)\,\mathbf{s}_\theta(\x_k,t_k)\Big]\Delta t + \sqrt{\beta(t_k)\Delta t}\;\bz_k,
+  \qquad \bz_k\sim\mathcal{N}(0,\mathbf{I}),
+  \label{eq:em}
+\end{equation}
+le bruit étant supprimé au dernier pas. L'erreur faible de ce schéma est d'ordre $O(\Delta t)$~\cite{kloeden1992} ; nous l'étudions empiriquement en faisant varier $K$.
+
+%=====================================================================
+\section{Lecture Monte Carlo des modèles de diffusion}
+\label{sec:mc}
+%=====================================================================
+
+Les modèles de diffusion sont intrinsèquement des objets Monte Carlo, à trois niveaux.
+
+\paragraph{(i) Entraînement.} La perte~\eqref{eq:dsm} est une triple espérance ; chaque mini-lot en fournit un estimateur Monte Carlo sans biais, obtenu en tirant $t$, $\x_0$ et $\bz$. La descente de gradient stochastique est donc une approximation stochastique (Robbins--Monro) dont la variance provient majoritairement du tirage de $t$ et de $\bz$. La moyenne exponentielle des poids (EMA) joue le rôle d'un moyennage de Polyak--Ruppert qui réduit cette variance.
+
+\paragraph{(ii) Échantillonnage.} Le schéma~\eqref{eq:em} est une simulation Monte Carlo de trajectoires d'EDS. Deux erreurs s'y combinent : l'erreur de discrétisation (biais, $O(\Delta t)$) et l'erreur d'approximation du score $\|\mathbf{s}_\theta-\nabla\log p_t\|$.
+
+\paragraph{(iii) Utilisation en aval.} Une fois le générateur entraîné, on estime une quantité de risque $\theta^\star = \E[\varphi(\mathbf{X})]$ par
+$\hat\theta_N = \frac1N\sum_{i=1}^N\varphi(\mathbf{X}^{(i)})$, $\mathbf{X}^{(i)}$ i.i.d. issus du générateur. L'erreur se décompose en
+\begin{equation}
+  \hat\theta_N - \theta^\star =
+  \underbrace{\big(\hat\theta_N - \E_{q_\theta}[\varphi]\big)}_{\text{erreur statistique }O(N^{-1/2})}
+  + \underbrace{\big(\E_{q_\theta}[\varphi] - \E_{p_0}[\varphi]\big)}_{\text{biais du modèle génératif}},
+  \label{eq:decomp}
+\end{equation}
+où $q_\theta$ est la loi effectivement échantillonnée. Si $\varphi$ est 1-lipschitzienne, la dualité de Kantorovich--Rubinstein donne $|\E_{q_\theta}\varphi-\E_{p_0}\varphi|\le W_1(q_\theta,p_0)$, ce qui justifie l'usage de la distance de Wasserstein comme métrique de validation. Augmenter $N$ ne réduit que le premier terme : un générateur biaisé donne des estimations \emph{précises mais fausses}.
+
+Pour l'Expected Shortfall au niveau $a$, $\mathrm{ES}_a = -\E[X\mid X\le q_a]$, seule une fraction $a$ des tirages contribue ; pour $a=1\,\%$ l'erreur statistique est donc environ $1/\sqrt{a}=10$ fois plus grande que pour une moyenne, ce qui motive l'emploi de grands $N$.
+
+\paragraph{(iv) Comparaison de modèles et variables aléatoires communes.} Pour comparer deux générateurs $A$ et $B$ (par exemple deux valeurs de $\lambda$), on estime une différence $\Delta = \theta_B-\theta_A$. Si les deux estimateurs sont calculés avec des tirages indépendants, $\mathrm{Var}(\hat\Delta) = \mathrm{Var}(\hat\theta_A)+\mathrm{Var}(\hat\theta_B)$. Si au contraire on utilise les \emph{mêmes} variables aléatoires (même bruit initial $\x(1)$ et mêmes incréments browniens $\bz_k$ dans~\eqref{eq:em}), on obtient
+\begin{equation}
+  \mathrm{Var}(\hat\Delta) = \mathrm{Var}(\hat\theta_A)+\mathrm{Var}(\hat\theta_B) - 2\,\mathrm{Cov}(\hat\theta_A,\hat\theta_B),
+\end{equation}
+d'autant plus petite que les deux générateurs transforment le bruit de façon semblable~\cite{glasserman2003}. Un échantillonneur de diffusion est une application déterministe du bruit, ce qui rend cette technique particulièrement naturelle.
+
+%=====================================================================
+\section{Optimisation en domaine fréquentiel : la perte STFT}
+\label{sec:stft}
+%=====================================================================
+
+\subsection{Motivation}
+
+La perte~\eqref{eq:dsm} est une erreur quadratique point par point. Elle ne pondère pas explicitement les propriétés \emph{globales} d'une trajectoire (énergie par bande de fréquence, évolution temporelle de cette énergie). Or, pour une série de rendements $r_t=\sigma_t\epsilon_t$, la transformée de Fourier à court terme
+\begin{equation}
+  S_x(m,\omega) = \sum_{n} x_n\, w(n-mH)\, e^{-i\omega n}
+\end{equation}
+(avec fenêtre de Hann $w$ de longueur $N_{\mathrm{fft}}$ et pas $H$) a une propriété intéressante : par l'identité de Parseval, l'énergie de la trame $m$, $\sum_\omega|S_x(m,\omega)|^2$, est proportionnelle à la variance locale $\sum_n w^2(n-mH)\,x_n^2$. Le \emph{module} du spectrogramme encode donc la trajectoire de volatilité $\sigma_t$, c'est-à-dire précisément le regroupement de volatilité que la perte point par point ignore, tandis que la phase porte le signe des rendements, essentiellement imprévisible.
+
+\subsection{Perte STFT multi-résolution}
+
+Suivant Yamamoto \textit{et al.}~\cite{yamamoto2020}, pour deux signaux $\x,\hat\x$ et une résolution $(N_{\mathrm{fft}},H)$ :
+\begin{align}
+  \mathcal{L}_{\mathrm{sc}}(\x,\hat\x) &= \frac{\big\|\,|S_\x|-|S_{\hat\x}|\,\big\|_F}{\big\|\,|S_\x|\,\big\|_F}, \\
+  \mathcal{L}_{\mathrm{mag}}(\x,\hat\x) &= \frac{1}{|S|}\big\|\log|S_\x| - \log|S_{\hat\x}|\big\|_1,
+\end{align}
+et la perte multi-résolution moyenne ces termes sur $R$ résolutions. Nous utilisons $(N_{\mathrm{fft}},H)\in\{(16,4),(32,8),(64,16)\}$, adaptées à des fenêtres de 128 jours : les petites fenêtres sont précises en temps (épisodes de volatilité courts), les grandes en fréquence.
+
+\subsection{Intégration dans l'objectif de diffusion}
+
+La perte STFT ne peut pas s'appliquer directement au bruit $\bz$. On l'applique à l'\emph{estimation débruitée} de Tweedie
+\begin{equation}
+  \hat\x_0(\x_t,t) = \frac{\x_t - \sigma(t)\,\bm{\epsilon}_\theta(\x_t,t)}{\alpha(t)},
+\end{equation}
+qui est l'estimateur de $\E[\x_0\mid\x_t]$ associé au score appris. L'objectif total est
+\begin{equation}
+  \mathcal{L}(\theta) = \mathcal{L}_{\mathrm{DSM}}(\theta) + \lambda\,\E\Big[\alpha(t)^2\,\big(\mathcal{L}_{\mathrm{sc}}+\mathcal{L}_{\mathrm{mag}}\big)(\x_0,\hat\x_0)\Big].
+  \label{eq:total}
+\end{equation}
+La pondération $\alpha(t)^2$ est essentielle : pour $t$ proche de 1, $\hat\x_0$ est une division par $\alpha(t)\approx e^{-5}$ qui amplifie fortement l'erreur, et le meilleur estimateur de $\x_0$ est de toute façon proche de la moyenne conditionnelle, sans structure. La perte fréquentielle n'agit donc qu'aux faibles niveaux de bruit, là où la structure fine est déterminée.
+
+\begin{remarque}
+$\mathcal{L}_{\mathrm{DSM}}$ est minimisée par le vrai score ; l'ajout de~\eqref{eq:total} introduit en général un biais : le minimiseur n'est plus exactement $\nabla\log p_t$. La perte STFT agit donc comme un \emph{a priori} inductif, dont l'effet doit être mesuré empiriquement (section~\ref{sec:resB}).
+\end{remarque}
+
+%=====================================================================
+\section{Protocole expérimental}
+\label{sec:protocole}
+%=====================================================================
+
+\subsection{Expérience A : modèle scalaire (code fourni)}
+
+\paragraph{Données.} $50\,000$ rendements journaliers i.i.d. $r = \mu + s\,T$, $T\sim t_4$, avec $\mu=3\cdot10^{-4}$, $s=0{,}01$ (graine fixe). Les données sont centrées-réduites avant l'entraînement.
+
+\paragraph{Modèle.} Perceptron à deux couches cachées de 256 unités (GELU), entrée = rendement scalaire concaténé à un plongement sinusoïdal du temps de dimension 64. EMA des poids (taux $0{,}99$), Adam ($10^{-3}$), lots de 512, jusqu'à 100 époques. Tous les 10 époques, $10\,000$ échantillons sont générés ; l'entraînement s'arrête si la kurtosis générée dépasse celle des données, ou après 3 contrôles sans amélioration (après une phase de \og rodage \fg{} de 30 époques). Les poids EMA retenus sont ceux du fichier \texttt{best\_sde\_ema\_weights.pth} fourni.
+
+\paragraph{Évaluation.} Nous réévaluons ce point de contrôle avec $N=50\,000$ tirages ($K=200$ pas d'Euler--Maruyama), en le comparant à un Monte Carlo gaussien et à un Monte Carlo Student-$t_4$ (le vrai processus, donc une référence \og oracle \fg{}), tous calibrés sur la moyenne et l'écart-type empiriques. Nous faisons varier $K\in\{10,\dots,500\}$, et mesurons l'erreur Monte Carlo de l'ES par rééchantillonnage (200 répétitions). Les trajectoires de 252 jours sont produites par la fonction \texttt{euler\_maruyama\_sampler\_paths} du code.
+
+\subsection{Expérience B : diffusion sur séquences et perte STFT}
+
+\paragraph{Données.} Pour disposer d'une dépendance temporelle connue, nous simulons un processus GARCH(1,1)~\cite{bollerslev1986}, avec des innovations de Student-$t_5$ standardisées :
+\begin{equation}
+  r_t = \sigma_t\epsilon_t,\qquad \sigma_t^2 = \omega + a\,r_{t-1}^2 + b\,\sigma_{t-1}^2,
+  \qquad (\omega,a,b) = (2\cdot10^{-6},\,0{,}08,\,0{,}90),
+\end{equation}
+soit une volatilité journalière inconditionnelle de $1\,\%$ et une forte persistance ($a+b=0{,}98$). La série est découpée en $20\,000$ fenêtres disjointes de $L=128$ jours. Un second jeu indépendant (autre graine) sert de référence pour l'évaluation. Le code de ces expériences complémentaires accompagne ce mémoire (dossier \texttt{code/}).
+
+\paragraph{Modèle.} Réseau convolutif 1D résiduel : 12 blocs de 64 canaux, convolutions dilatées (dilatations $1,2,\dots,32$ répétées deux fois, champ récepteur couvrant la fenêtre), normalisation de groupe, conditionnement en temps par plongement sinusoïdal et MLP. Le réseau prédit le bruit $\bm\epsilon_\theta\in\R^{128}$. Même VP-SDE que l'expérience A.
+
+\paragraph{Entraînement.} Adam ($2\cdot10^{-4}$), lots de 128, $6\,000$ itérations, écrêtage de gradient à 1, EMA $0{,}999$, sur CPU. Quatre configurations : $\lambda=0$ (DSM seul), $\lambda=0{,}2$ et $\lambda=1$ dans~\eqref{eq:total}, et une configuration de contrôle $\lambda=1$ où la perte STFT n'est active que pour $\sigma(t)\le0{,}2$ (poids $\alpha(t)^2\,\mathbf{1}[\sigma(t)\le0{,}2]$). Toutes utilisent la même graine, donc les mêmes mini-lots, les mêmes $t$ et les mêmes bruits $\bz$ : seules les pertes diffèrent.
+
+\paragraph{Échantillonnage et métriques.} $3\,000$ fenêtres générées par configuration, $K=500$ pas d'Euler--Maruyama, avec la même graine pour toutes les configurations (variables aléatoires communes, section~\ref{sec:mc}). Nous comparons aussi une référence \og i.i.d. \fg{} obtenue en tirant les rendements indépendamment dans la loi marginale exacte : c'est le meilleur résultat qu'un modèle scalaire comme celui de l'expérience A puisse atteindre. Métriques : $W_1$ et kurtosis de la marginale, autocorrélations de $r_t$ et de $|r_t|$ (retards 1 à 20, erreur absolue moyenne par rapport aux données), spectre STFT moyen et dispersion intra-fenêtre de la log-énergie des trames (mesure fréquentielle du regroupement de volatilité), et enfin VaR et ES à 1\,\% du rendement cumulé sur les 20 derniers jours de chaque fenêtre, estimées par Monte Carlo, avec erreur standard par bootstrap (300 répétitions). La référence \og Données \fg{} utilise les $20\,000$ fenêtres du jeu de test.
+
+%=====================================================================
+\section{Résultats}
+%=====================================================================
+
+\subsection{Expérience A : le modèle scalaire}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/figure1_dashboard.png}
+  \caption{Figure produite par le code fourni : 10 trajectoires de rendement log-cumulé sur 252 jours pour le Monte Carlo gaussien, le Monte Carlo Student-$t_4$ et le modèle de diffusion ; à droite, histogrammes des rendements journaliers et densité normale de référence (pointillés).}
+  \label{fig:dashboard}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{Expérience A : statistiques des rendements journaliers ($N=50\,000$ tirages par méthode, $K=200$). VaR et ES au niveau 1\,\%, en valeur absolue. Valeurs théoriques du $t_4$ : VaR $=3{,}72\,\%$, ES $=5{,}19\,\%$, kurtosis $=+\infty$.}
+  \label{tab:A}
+  \begin{tabular}{lcccccc}
+    \toprule
+    & Écart-type & Asymétrie & Kurtosis & VaR$_{1\%}$ & ES$_{1\%}$ & $W_1$ \\
+    \midrule
+    Données ($t_4$)       & 1,414\,\% & 0,54 & 18,65 & 3,68\,\% & 4,98\,\% & --- \\
+    Diffusion (VP-SDE)    & 1,411\,\% & 0,23 & 14,24 & 3,69\,\% & 5,11\,\% & $1{,}1\times10^{-4}$ \\
+    MC gaussien           & 1,410\,\% & $-0{,}02$ & 0,04 & 3,30\,\% & 3,78\,\% & $1{,}9\times10^{-3}$ \\
+    MC Student-$t_4$ (oracle) & 1,416\,\% & 0,29 & 15,71 & 3,64\,\% & 5,17\,\% & $1{,}3\times10^{-4}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Loi marginale.} Le tableau~\ref{tab:A} et la figure~\ref{fig:densA} montrent que le modèle de diffusion reproduit très bien la loi marginale : sa distance $W_1$ aux données est 17 fois plus faible que celle du Monte Carlo gaussien et du même ordre que celle de l'oracle Student-$t$ (la statistique de Kolmogorov--Smirnov vaut $0{,}006$ contre $0{,}054$ pour le gaussien). Surtout, les mesures de risque de queue sont correctes : l'ES à 1\,\% générée ($5{,}11\,\%$) est proche de la valeur théorique ($5{,}19\,\%$), alors que le modèle gaussien la sous-estime d'environ 27\,\% ($3{,}78\,\%$). C'est l'apport principal du générateur appris : un Monte Carlo gaussien, même bien calibré en moyenne et variance, sous-estime systématiquement le risque extrême ; il s'agit du terme de biais de~\eqref{eq:decomp}, qu'aucune augmentation de $N$ ne corrige.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/expA_density.pdf}
+  \caption{Expérience A : densités des rendements journaliers (gauche) et en échelle logarithmique pour visualiser les queues (droite).}
+  \label{fig:densA}
+\end{figure}
+
+\paragraph{Instabilité de la kurtosis.} La kurtosis en excès d'une loi $t_\nu$ vaut $6/(\nu-4)$ et est \emph{infinie} pour $\nu=4$. La kurtosis empirique ne converge donc pas : elle est dominée par quelques observations extrêmes. On le voit au tableau~\ref{tab:steps} : à $W_1$ quasi constant, la kurtosis générée fluctue entre $6{,}8$ et $17{,}8$ selon le nombre de pas $K$ (c'est-à-dire selon la réalisation du bruit), et même l'oracle obtient $15{,}7$ contre $18{,}7$ pour les données. Le critère d'arrêt du code (arrêt dès que la kurtosis générée dépasse celle des données) repose donc sur une statistique de variance infinie : la décision prise à chaque contrôle est en grande partie aléatoire. Des critères fondés sur des quantités à variance finie, comme $W_1$, les quantiles extrêmes ou l'ES, sont préférables.
+
+\begin{table}[t]
+  \centering
+  \caption{Expérience A : sensibilité au nombre de pas d'Euler--Maruyama ($20\,000$ tirages).}
+  \label{tab:steps}
+  \begin{tabular}{rccc}
+    \toprule
+    $K$ & $W_1$ & Kurtosis & ES$_{1\%}$ \\
+    \midrule
+    10  & $1{,}69\times10^{-3}$ & 24,16 & 7,13\,\% \\
+    25  & $4{,}95\times10^{-4}$ & 14,99 & 5,64\,\% \\
+    50  & $2{,}81\times10^{-4}$ & 17,75 & 5,44\,\% \\
+    100 & $1{,}77\times10^{-4}$ & 14,51 & 4,79\,\% \\
+    200 & $1{,}59\times10^{-4}$ & 6,75  & 4,98\,\% \\
+    500 & $1{,}40\times10^{-4}$ & 14,43 & 5,21\,\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Erreur de discrétisation.} $W_1$ décroît de façon monotone avec $K$ (tableau~\ref{tab:steps}, figure~\ref{fig:steps}) : avec $K=10$ pas, l'erreur de discrétisation domine et l'ES est surestimée de 37\,\% ($7{,}13\,\%$) ; à partir de $K\approx100$, le gain devient marginal et l'erreur restante est celle du score appris. On observe donc en pratique le compromis biais/coût du schéma d'Euler--Maruyama.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.85\linewidth]{figs/expA_steps.pdf}
+  \caption{Expérience A : distance $W_1$ (gauche) et kurtosis (droite) en fonction du nombre de pas $K$.}
+  \label{fig:steps}
+\end{figure}
+
+\paragraph{Erreur Monte Carlo sur l'ES.} En rééchantillonnant $n$ tirages parmi les sorties du générateur, l'écart-type de l'estimateur de l'ES à 1\,\% vaut $1{,}05\,\%$ pour $n=500$, $0{,}75\,\%$ pour $n=1\,000$, $0{,}33\,\%$ pour $n=5\,000$, $0{,}23\,\%$ pour $n=10\,000$ et $0{,}11\,\%$ pour $n=50\,000$. Le rapport entre $n=500$ et $n=50\,000$ est de $9{,}2$, proche du facteur $\sqrt{100}=10$ prédit par la vitesse $O(N^{-1/2})$. Avec $500$ tirages, l'erreur statistique sur l'ES ($\pm1$ point) est du même ordre que l'écart entre modèle gaussien et modèle à queues épaisses. Or le code simule $500$ trajectoires : pour une mesure de risque définie sur la trajectoire entière (par exemple l'ES du rendement annuel), il faudrait en simuler au moins quelques milliers pour que la comparaison soit significative.
+
+\paragraph{Absence de dépendance temporelle.} La fonction \texttt{euler\_maruyama\_sampler\_paths} génère chaque jour par un appel indépendant au modèle scalaire, puis cumule les rendements. Sur 200 trajectoires de 252 jours, les autocorrélations des rendements et des rendements absolus aux retards 1 à 10 sont toutes inférieures à $0{,}01$ en valeur absolue (par exemple $-0{,}003$ et $-0{,}007$ au retard 1). Les trajectoires de la figure~\ref{fig:dashboard} sont donc des marches aléatoires à incréments i.i.d., comme le Monte Carlo Student-$t$ : le modèle de diffusion apprend la \emph{loi marginale}, pas la \emph{dynamique}. Ceci motive l'expérience B, où la diffusion opère sur des fenêtres entières.
+
+\subsection{Expérience B : diffusion sur séquences et perte STFT}
+\label{sec:resB}
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Expérience B : $3\,000$ fenêtres de 128 jours par générateur. $W_1$ : distance à la loi marginale des données (la ligne i.i.d. donne le plancher dû à l'échantillonnage). $\rho_{|r|}(1)$ : autocorrélation de $|r_t|$ au retard 1 ; EAM : erreur absolue moyenne de l'ACF de $|r_t|$ sur les retards 1 à 20. Err.\ spectre : écart absolu moyen du log-spectre STFT moyen ($N_{\mathrm{fft}}=32$). VaR et ES à 1\,\% du rendement cumulé sur 20 jours, $\pm$ erreur standard bootstrap.}
+  \label{tab:B}
+  \setlength{\tabcolsep}{3pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{lccccccc}
+    \toprule
+    & Éc.-type & $W_1$ & $\rho_{|r|}(1)$ & EAM ACF & Err.\ spectre & VaR$_{20\mathrm{j}}$ (\%) & ES$_{20\mathrm{j}}$ (\%) \\
+    \midrule
+    Données (GARCH)            & 1,007\,\% & ---                   & 0,108     & ---   & ---   & $11{,}56\pm0{,}31$ & $15{,}81\pm0{,}52$ \\
+    i.i.d.\ (marginale exacte) & 1,011\,\% & $3{,}7\times10^{-5}$  & $-0{,}009$ & 0,072 & 0,080 & $10{,}91\pm0{,}48$ & $13{,}57\pm0{,}65$ \\
+    \midrule
+    DSM ($\lambda=0$)          & 0,988\,\% & $7{,}7\times10^{-5}$  & 0,109     & \textbf{0,006} & \textbf{0,004} & $11{,}11\pm0{,}39$ & $16{,}70\pm1{,}91$ \\
+    DSM + STFT ($\lambda=0{,}2$) & 1,217\,\% & $1{,}6\times10^{-3}$ & 0,098   & 0,015 & 0,222 & $14{,}39\pm0{,}80$ & $20{,}56\pm1{,}69$ \\
+    DSM + STFT ($\lambda=1$)   & 1,473\,\% & $3{,}6\times10^{-3}$  & 0,065     & 0,033 & 0,443 & $16{,}85\pm0{,}77$ & $21{,}51\pm1{,}22$ \\
+    DSM + STFT ($\lambda=1$, $\sigma\le0{,}2$) & 0,973\,\% & $1{,}0\times10^{-4}$ & 0,107 & 0,008 & 0,010 & $10{,}90\pm0{,}36$ & $16{,}27\pm1{,}79$ \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/expB_acf.pdf}
+  \caption{Expérience B : autocorrélations des rendements (gauche) et des rendements absolus (droite), calculées dans chaque fenêtre puis moyennées. Le décalage d'environ $-1/L\approx-0{,}008$ visible partout, données comprises, est le biais dû au centrage intra-fenêtre.}
+  \label{fig:acf}
+\end{figure}
+
+\paragraph{La diffusion sur séquences capture le regroupement de volatilité.} Avec la seule perte DSM, le modèle convolutif reproduit la loi marginale ($W_1=7{,}7\times10^{-5}$, écart-type à $-2\,\%$) et surtout la dépendance temporelle : l'autocorrélation de $|r_t|$ suit celle des données sur les 20 retards (figure~\ref{fig:acf}, EAM $=0{,}006$), tandis que l'autocorrélation des rendements eux-mêmes reste nulle, comme dans les données. Le générateur i.i.d., qui a pourtant la loi marginale \emph{exacte}, n'a aucune autocorrélation de $|r_t|$ (EAM $=0{,}072$). C'est la différence essentielle avec l'expérience A.
+
+\paragraph{Conséquence pour le Monte Carlo de risque.} Le regroupement de volatilité n'affecte pas l'écart-type du rendement cumulé (les rendements restent non corrélés), mais il épaissit sa queue : plusieurs jours de forte volatilité s'enchaînent. Le générateur i.i.d.\ sous-estime ainsi l'ES à 20 jours de 14\,\% ($13{,}57\,\%$ contre $15{,}81\,\%$, écart supérieur à deux erreurs standard), \emph{alors que sa loi journalière est parfaite}. Le modèle DSM donne $16{,}70\pm1{,}91\,\%$, compatible avec les données. C'est une illustration directe du terme de biais de~\eqref{eq:decomp} : valider un générateur sur sa seule loi marginale ne suffit pas pour des quantités de risque dépendant de la trajectoire.
+
+\paragraph{La perte STFT, appliquée à tous les niveaux de bruit, dégrade le modèle.} Contrairement à l'intuition de la section~\ref{sec:stft}, ajouter la perte STFT n'améliore aucune métrique de dépendance et en dégrade la plupart, d'autant plus que $\lambda$ est grand (tableau~\ref{tab:B}). L'effet dominant est une \emph{inflation de la variance} : l'écart-type généré augmente de 21\,\% ($\lambda=0{,}2$) puis de 46\,\% ($\lambda=1$), ce qui se lit directement sur le spectre STFT moyen (figure~\ref{fig:stft}, gauche), translaté vers le haut. L'autocorrélation de $|r_t|$ s'affaiblit ($0{,}065$ au retard 1 pour $\lambda=1$) et l'ES à 20 jours est surestimée de 30 à 36\,\%. Seule la dispersion de l'énergie des trames (figure~\ref{fig:stft}, droite), c'est-à-dire la quantité directement visée par la perte, est légèrement mieux reproduite avec $\lambda=0{,}2$ ($0{,}687$ contre $0{,}688$ pour les données et $0{,}674$ pour DSM), mais au prix d'un biais de niveau important.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/expB_stft.pdf}
+  \caption{Expérience B : log-module moyen de la STFT ($N_{\mathrm{fft}}=32$, recouvrement 75\,\%) en fonction de la fréquence (gauche) ; distribution, sur les fenêtres, de l'écart-type de la log-énergie des trames (droite), mesure fréquentielle du regroupement de volatilité.}
+  \label{fig:stft}
+\end{figure}
+
+\paragraph{Remarque sur le spectre.} Les rendements étant non corrélés, leur spectre de puissance est plat ; la figure~\ref{fig:stft} le confirme. Il est néanmoins intéressant que le générateur i.i.d.\ ait un log-module moyen \emph{supérieur} à celui des données, à variance égale : la moyenne de $|S|$, racine de l'énergie locale, est plus faible lorsque cette énergie est plus dispersée (inégalité de Jensen), donc en présence de regroupement de volatilité. Le module de la STFT porte bien l'information de volatilité locale, comme prévu à la section~\ref{sec:stft}.
+
+\subsection{Pourquoi la perte STFT biaise le score}
+
+Le mécanisme est le suivant.
+
+\begin{proposition}[Contraction de l'espérance conditionnelle]
+Soit $\hat\x_0^\star = \E[\x_0\mid\x_t]$ le débruiteur optimal au sens de l'erreur quadratique. Alors
+\begin{equation}
+  \E\|\hat\x_0^\star\|^2 = \E\|\x_0\|^2 - \E\|\x_0-\hat\x_0^\star\|^2 \ <\ \E\|\x_0\|^2 .
+\end{equation}
+Si de plus la STFT utilise une fenêtre de Hann avec un recouvrement de 75\,\%, la somme $\sum_m w^2(n-mH)$ est constante et, aux effets de bord près, $\sum_{m,\omega}|S_\x(m,\omega)|^2 = C\,\|\x\|^2$. L'énergie spectrale de $\hat\x_0^\star$ est donc strictement inférieure à celle de $\x_0$.
+\end{proposition}
+
+\begin{proof}
+$\hat\x_0^\star$ est $\sigma(\x_t)$-mesurable et $\E[\x_0-\hat\x_0^\star\mid\x_t]=0$, donc $\E\langle \x_0-\hat\x_0^\star,\hat\x_0^\star\rangle=0$. Il suffit de développer $\E\|\x_0\|^2 = \E\|(\x_0-\hat\x_0^\star)+\hat\x_0^\star\|^2$.
+\end{proof}
+
+Or, d'après la formule de Tweedie, le score est une fonction affine du débruiteur :
+\begin{equation}
+  \nabla\log p_t(\x_t) = \frac{\alpha(t)\,\hat\x_0^\star-\x_t}{\sigma^2(t)}.
+\end{equation}
+Minimiser $\mathcal{L}_{\mathrm{DSM}}$ revient exactement à apprendre $\hat\x_0^\star$. La perte STFT exige au contraire que $|S_{\hat\x_0}|$ soit proche de $|S_{\x_0}|$ \emph{échantillon par échantillon}, donc que $\hat\x_0$ ait autant d'énergie que $\x_0$, ce qui est incompatible avec la proposition dès que $\sigma(t)$ n'est pas petit. Le compromis obtenu est un débruiteur \og trop énergique \fg{}, donc un score qui écarte trop les échantillons de l'origine, d'où l'inflation de variance observée.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/expB_shrink.pdf}
+  \caption{Vérification du mécanisme sur $1\,000$ fenêtres de données. Gauche : énergie relative de l'estimation débruitée $\hat\x_0$ selon le niveau de bruit ; la courbe pointillée $1-\mathrm{MSE}$ est la valeur prédite par la proposition pour le modèle DSM. Droite : erreur quadratique de débruitage.}
+  \label{fig:shrink}
+\end{figure}
+
+La figure~\ref{fig:shrink} confirme cette analyse sur les modèles entraînés. Pour le modèle DSM, l'énergie de $\hat\x_0$ suit de près la prédiction $1-\mathrm{MSE}$ de la proposition (par exemple $0{,}686$ contre $0{,}709$ pour $\sigma=0{,}58$) : le réseau a bien appris une espérance conditionnelle. Les modèles STFT ont une énergie nettement plus grande aux bruits intermédiaires et forts ($0{,}60$ contre $0{,}46$ pour $\sigma=0{,}78$ avec $\lambda=1$) et une erreur de débruitage plus élevée : ils ne sont plus des estimateurs MMSE. Aux faibles bruits ($\sigma\lesssim0{,}3$), toutes les courbes coïncident, car $\hat\x_0^\star\approx\x_0$ et la contrainte spectrale est alors presque satisfaite d'elle-même.
+
+\paragraph{Expérience de contrôle.} Cette analyse prédit qu'en restreignant la perte STFT aux faibles bruits, son effet néfaste doit disparaître. C'est ce qu'on observe (dernière ligne du tableau~\ref{tab:B}) : avec $\sigma(t)\le0{,}2$, l'écart-type, $W_1$, l'ACF de $|r_t|$ et les mesures de risque sont du même ordre que pour DSM seul, et la courbe d'énergie se superpose à celle de DSM (figure~\ref{fig:shrink}). La perte devient neutre, mais elle n'apporte pas non plus de gain mesurable : dans ce régime, la structure de la série est déjà déterminée.
+
+\paragraph{Gain des variables aléatoires communes.} Les quatre configurations ayant été échantillonnées avec le même bruit, les trajectoires générées se correspondent une à une (figure~\ref{fig:samples}) ; la corrélation entre les rendements cumulés générés par DSM et par les variantes STFT vaut $0{,}94$ à $0{,}999$. En estimant l'erreur standard de la différence d'ES à 20 jours par un bootstrap apparié (mêmes indices pour les deux modèles) plutôt qu'indépendant, on obtient $\pm0{,}63$ au lieu de $\pm2{,}49$ points pour $\lambda=0{,}2$, $\pm1{,}09$ au lieu de $\pm2{,}21$ pour $\lambda=1$, et $\pm0{,}21$ au lieu de $\pm2{,}57$ pour la configuration de contrôle, soit une réduction de variance d'un facteur 4 à 150. Les différences $+3{,}86$ et $+4{,}81$ points ($\lambda=0{,}2$ et $1$) sont ainsi nettement significatives (6 et 4 erreurs standard), alors qu'avec des tirages indépendants la première ne le serait pas ($3{,}86/2{,}49\approx1{,}6$ erreur standard).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/expB_samples.pdf}
+  \caption{Exemples de fenêtres de 128 rendements journaliers. Les générateurs de diffusion partagent le même bruit initial et les mêmes incréments browniens (variables aléatoires communes), ce qui rend visible la déformation induite par la perte STFT : même forme, amplitude accrue.}
+  \label{fig:samples}
+\end{figure}
+
+%=====================================================================
+\section{Discussion}
+%=====================================================================
+
+\paragraph{Ce que montrent les expériences.} Un modèle de diffusion est un très bon générateur \emph{non paramétrique} de lois à queues épaisses : sans connaître la forme de la loi, il retrouve l'ES à 1\,\% d'une loi de Student à quelques pour cent près, là où le Monte Carlo gaussien se trompe de 27\,\%. Mais il n'apprend que la loi des objets sur lesquels il est entraîné. Entraîné sur des rendements scalaires, il produit des trajectoires à incréments i.i.d. ; entraîné sur des fenêtres, il reproduit la dynamique de volatilité, et cette dynamique change les mesures de risque agrégées de 14\,\% dans notre exemple. Pour la simulation Monte Carlo de portefeuilles, le choix de l'objet modélisé (point ou trajectoire) compte donc autant que la qualité du réseau.
+
+\paragraph{Sur l'optimisation en domaine fréquentiel.} Notre résultat sur la perte STFT est négatif, mais il s'explique. La perte de \emph{denoising score matching} a une propriété forte : son minimiseur est exactement le score, via l'espérance conditionnelle $\E[\x_0\mid\x_t]$. Toute perte auxiliaire comparant $\hat\x_0$ à $\x_0$ \emph{échantillon par échantillon} sur une quantité non linéaire (ici le module du spectrogramme) déplace ce minimiseur. Le cas de la STFT est particulièrement défavorable, car l'énergie spectrale de l'espérance conditionnelle est toujours inférieure à celle des données (proposition~1). En synthèse audio~\cite{yamamoto2020}, la perte STFT est appliquée à la sortie d'un générateur déterministe, pas à un estimateur bayésien du signal propre ; ce transfert n'est donc pas neutre. Trois pistes paraissent plus cohérentes :
+\begin{itemize}
+  \item comparer des \emph{distributions} de spectrogrammes (par exemple par une distance de Wasserstein ou une MMD entre statistiques STFT d'échantillons générés et de données), ce qui respecte le fait que seule la loi des trajectoires importe, au prix d'un échantillonnage pendant l'entraînement ;
+  \item faire la diffusion directement dans une représentation temps-fréquence inversible (STFT complexe, ondelettes), où la structure de volatilité est plus locale ;
+  \item utiliser la STFT comme \emph{métrique de validation} plutôt que comme perte : la dispersion de l'énergie des trames et le log-spectre moyen distinguent bien le générateur i.i.d. des modèles séquentiels (tableau~\ref{tab:B}).
+\end{itemize}
+Restreindre la perte aux faibles bruits la rend inoffensive, mais aussi inutile dans nos expériences.
+
+\paragraph{Validation et critères d'arrêt.} La kurtosis est un mauvais critère pour ces données : elle est infinie pour le $t_4$ de l'expérience A, et aussi pour le GARCH de l'expérience B, dont le quatrième moment est fini si et seulement si $(a+b)^2+(\kappa-1)a^2<1$, où $\kappa=9$ est le moment d'ordre 4 des innovations $t_5$ standardisées ; ici cette quantité vaut $1{,}012$. Les kurtoses empiriques observées (18,7 et 30,9) ne mesurent donc rien de stable. $W_1$, les quantiles extrêmes, l'ES avec son erreur standard et l'ACF de $|r_t|$ sont des critères plus fiables.
+
+\paragraph{Limites.} (i) Les données sont synthétiques ; c'est ce qui permet de connaître la vérité terrain, mais les rendements réels ont d'autres traits (effet de levier, asymétrie, non-stationnarité). (ii) Chaque configuration de l'expérience B n'a été entraînée qu'une fois (une graine, $6\,000$ itérations sur CPU) ; les variables aléatoires communes réduisent l'erreur d'\emph{échantillonnage} mais pas la variabilité due à l'\emph{entraînement}. Les écarts observés pour $\lambda>0$ sont cependant grands et monotones en $\lambda$, et le mécanisme est confirmé indépendamment (figure~\ref{fig:shrink}). (iii) Seules deux valeurs de $\lambda$ et un seuil de bruit ont été testés. (iv) Avec $3\,000$ fenêtres, l'ES à 1\,\% repose sur 30 observations, d'où des erreurs standard de 1 à 2 points. (v) Le point de contrôle de l'expérience A provient du code fourni et n'a pas été réentraîné ; l'échantillonneur y tronque les valeurs normalisées à $\pm20$, ce qui est sans effet pratique ici mais borne formellement la queue.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+
+Nous avons présenté les modèles de diffusion à base de score comme une chaîne de procédures Monte Carlo : estimation stochastique de la perte, simulation d'une EDS inverse, puis estimation de mesures de risque à partir des scénarios générés. Sur des rendements à queues épaisses, un modèle scalaire reproduit fidèlement la loi journalière et corrige le biais de queue du modèle gaussien, mais ne génère aucune dépendance temporelle ; un modèle sur fenêtres capture le regroupement de volatilité et donne une ES agrégée compatible avec la vérité, là où un générateur i.i.d. la sous-estime de 14\,\%.
+
+L'ajout d'une perte STFT multi-résolution sur l'estimation débruitée, appliqué à tous les niveaux de bruit, dégrade au contraire le modèle (variance gonflée de 21 à 46\,\%, ES surestimée de 30 à 36\,\%). Nous l'expliquons par une incompatibilité structurelle : l'espérance conditionnelle, cible exacte du score matching, a une énergie spectrale inférieure à celle des données, et la contraindre à l'égaler biaise le score. Une expérience de contrôle restreignant la perte aux faibles bruits confirme ce diagnostic. L'information temps-fréquence reste pertinente pour les séries financières, mais elle semble mieux exploitée comme critère de validation ou à travers une comparaison de distributions que comme perte appariée.
+
+Enfin, les variables aléatoires communes, naturelles pour un échantillonneur de diffusion, réduisent fortement la variance des comparaisons entre modèles et devraient être utilisées systématiquement pour ce type d'étude.
+
+%=====================================================================
+\begin{thebibliography}{99}
+\bibitem{anderson1982} B.~D.~O. Anderson. Reverse-time diffusion equation models. \emph{Stochastic Processes and their Applications}, 12(3):313--326, 1982.
+\bibitem{bollerslev1986} T.~Bollerslev. Generalized autoregressive conditional heteroskedasticity. \emph{Journal of Econometrics}, 31(3):307--327, 1986.
+\bibitem{cont2001} R.~Cont. Empirical properties of asset returns: stylized facts and statistical issues. \emph{Quantitative Finance}, 1(2):223--236, 2001.
+\bibitem{glasserman2003} P.~Glasserman. \emph{Monte Carlo Methods in Financial Engineering}. Springer, 2003.
+\bibitem{ho2020} J.~Ho, A.~Jain, P.~Abbeel. Denoising diffusion probabilistic models. \emph{NeurIPS}, 2020.
+\bibitem{kloeden1992} P.~E. Kloeden, E.~Platen. \emph{Numerical Solution of Stochastic Differential Equations}. Springer, 1992.
+\bibitem{rasul2021} K.~Rasul, C.~Seward, I.~Schuster, R.~Vollgraf. Autoregressive denoising diffusion models for multivariate probabilistic time series forecasting. \emph{ICML}, 2021.
+\bibitem{sohl2015} J.~Sohl-Dickstein, E.~Weiss, N.~Maheswaranathan, S.~Ganguli. Deep unsupervised learning using nonequilibrium thermodynamics. \emph{ICML}, 2015.
+\bibitem{song2021} Y.~Song, J.~Sohl-Dickstein, D.~P. Kingma, A.~Kumar, S.~Ermon, B.~Poole. Score-based generative modeling through stochastic differential equations. \emph{ICLR}, 2021.
+\bibitem{tashiro2021} Y.~Tashiro, J.~Song, Y.~Song, S.~Ermon. CSDI: Conditional score-based diffusion models for probabilistic time series imputation. \emph{NeurIPS}, 2021.
+\bibitem{vincent2011} P.~Vincent. A connection between score matching and denoising autoencoders. \emph{Neural Computation}, 23(7):1661--1674, 2011.
+\bibitem{yamamoto2020} R.~Yamamoto, E.~Song, J.-M. Kim. Parallel WaveGAN: a fast waveform generation model based on generative adversarial networks with multi-resolution spectrogram. \emph{ICASSP}, 2020.
+\end{thebibliography}
+
+\end{document}
